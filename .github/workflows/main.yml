@@ -9,6 +9,24 @@ jobs:
         with: { distribution: 'temurin', java-version: '17' }
       - uses: subosito/flutter-action@v2
         with: { flutter-version: '3.24.5', channel: 'stable' }
+
+      - name: Gerar estrutura Android base
+        run: |
+          flutter create --platforms=android --project-name stark temp_app
+          cp -r temp_app/android .
+          cp temp_app/pubspec.yaml ./pubspec_backup.yaml || true
+
+      - name: Ajustar Gradle e pacote
+        run: |
+          sed -i 's/com.example.temp_app/com.example.stark/g' android/app/build.gradle
+          sed -i 's/com.example.temp_app/com.example.stark/g' android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin/com/example/stark
+          if [ -f android/app/src/main/kotlin/com/example/temp_app/MainActivity.kt ]; then
+            mv android/app/src/main/kotlin/com/example/temp_app/MainActivity.kt android/app/src/main/kotlin/com/example/stark/MainActivity.kt
+            sed -i 's/package com.example.temp_app/package com.example.stark/g' android/app/src/main/kotlin/com/example/stark/MainActivity.kt
+          fi
+          rm -rf android/app/src/main/kotlin/com/example/temp_app temp_app
+
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
