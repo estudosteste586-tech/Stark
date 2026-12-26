@@ -17,42 +17,451 @@ jobs:
       - name: Gerar APK Stark
         run: |
           set -e
+          rm -rf _build
           mkdir -p _build
           cd _build
           flutter create --org com.stark --project-name stark --platforms=android .
-
-          # Copia os códigos e o pubspec DEPOIS do flutter create
-          if [ -f ../lib/main.dart ]; then
-            cp ../lib/main.dart lib/main.dart
-          else
-            cp ../lib/lib/main.dart lib/main.dart
-          fi
-          cp ../lib/stark_service.dart lib/stark_service.dart
-          cp ../pubspec.yaml ./pubspec.yaml
-          printf "\nflutter:\n  uses-material-design: true\n" >> pubspec.yaml
           rm -f test/widget_test.dart
 
-          # Permissões Internet e Microfone
-          perl -0pi -e 's/<application/<uses-permission android:name="android.permission.INTERNET"\/><uses-permission android:name="android.permission.RECORD_AUDIO"\/><application/' android/app/src/main/AndroidManifest.xml
+          cat > pubspec.yaml <<'EOF'
+          name: stark
+          description: Stark AI Assistant
+          publish_to: 'none'
+          version: 1.0.0+1
 
-          # Corrige Kotlin DSL (.kts) do Flutter 3.24+
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/' android/app/build.gradle.kts
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/' android/app/build.gradle.kts
-            sed -i 's/targetSdk = flutter.targetSdkVersion/targetSdk = 35/' android/app/build.gradle.kts
-            sed -i 's/JavaVersion.VERSION_1_8/JavaVersion.VERSION_17/g' android/app/build.gradle.kts
-          fi
+          environment:
+            sdk: '>=3.0.0 <4.0.0'
 
-          # Corrige também Groovy por segurança
-          if [ -f android/app/build.gradle ]; then
-            sed -i 's/compileSdkVersion.*/compileSdkVersion 35/' android/app/build.gradle
-            sed -i 's/minSdkVersion.*/minSdkVersion 23/' android/app/build.gradle
-            sed -i 's/targetSdkVersion.*/targetSdkVersion 35/' android/app/build.gradle
-            sed -i 's/JavaVersion.VERSION_1_8/JavaVersion.VERSION_17/g' android/app/build.gradle
-          fi
+          dependencies:
+            flutter:
+              sdk: flutter
 
-          printf '\nandroid.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\n' >> android/gradle.properties
+          flutter:
+            uses-material-design: true
+          EOF
 
+          cat > lib/main.dart <<'DART'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'dart:typed_data';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              systemNavigationBarColor: Colors.black,
+            ));
+            runApp(const StarkApp());
+          }
+
+          class StarkApp extends StatelessWidget {
+            const StarkApp({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+              title: 'STARK',
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(
+                brightness: Brightness.dark,
+                scaffoldBackgroundColor: const Color(0xFF0A0A0F),
+                fontFamily: 'monospace',
+              ),
+              home: const StarkHome(),
+            );
+          }
+
+          class StarkHome extends StatefulWidget {
+            const StarkHome({super.key});
+            @override
+            State<StarkHome> createState() => _StarkHomeState();
+          }
+
+          class _StarkHomeState extends State<StarkHome> with SingleTickerProviderStateMixin {
+            static const _channel = MethodChannel('com.stark/native');
+            static const _groqKey = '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';
+            static const _systemPrompt = 'Você é o STARK, assistente pessoal inspirado no Tony Stark. Responda SEMPRE em português do Brasil, direto, confiante, com sarcasmo elegante quando couber. Chame o usuário de senhor ocasionalmente. Respostas simples: máximo 2-3 frases.';
+
+            late AnimationController _pulse;
+            final List<ChatMsg> _messages = [];
+            final ScrollController _scroll = ScrollController();
+            final List<Map<String, String>> _history = [];
+            bool _recording = false, _thinking = false, _speaking = false, _ready = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _pulse = AnimationController(vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
+              _boot();
+            }
+
+            Future<void> _boot() async {
+              try { await _channel.invokeMethod('requestMic'); } catch (_) {}
+              if (mounted) setState(() => _ready = true);
+              _add('Stark', 'Stark online. Pronto para você, senhor.', isStark: true);
+              await _speak('Stark online. Pronto para você, senhor.');
+            }
+
+            Future<void> _speak(String text) async {
+              try {
+                await _channel.invokeMethod('speak', {'text': text, 'url': ''});
+              } catch (_) {}
+            }
+
+            Future<void> _toggle() async {
+              if (_recording) {
+                String? path;
+                try { path = await _channel.invokeMethod<String>('stopRecord'); } catch (_) {}
+                setState(() { _recording = false; _thinking = true; });
+                if (path == null) { if (mounted) setState(() => _thinking = false); return; }
+                final text = await _transcribe(path);
+                if (text != null && text.trim().isNotEmpty) {
+                  _add('Você', text.trim());
+                  final reply = await _chat(text.trim());
+                  _add('Stark', reply, isStark: true);
+                  if (mounted) setState(() { _thinking = false; _speaking = true; });
+                  await _speak(reply);
+                  await Future.delayed(const Duration(seconds: 3));
+                  if (mounted) setState(() => _speaking = false);
+                } else {
+                  if (mounted) setState(() => _thinking = false);
+                  _add('Stark', 'Não entendi, tente de novo.', isStark: true);
+                }
+              } else {
+                try {
+                  final ok = await _channel.invokeMethod<bool>('requestMic');
+                  if (ok == true) {
+                    await _channel.invokeMethod('startRecord');
+                    setState(() => _recording = true);
+                  } else {
+                    await _channel.invokeMethod('requestMic');
+                    _add('Stark', 'Permita o microfone e toque novamente.', isStark: true);
+                  }
+                } catch (_) {}
+              }
+            }
+
+            Future<String?> _transcribe(String filePath) async {
+              final file = File(filePath);
+              if (!await file.exists()) return null;
+              final bytes = await file.readAsBytes();
+              final boundary = '----StarkBoundary${DateTime.now().millisecondsSinceEpoch}';
+              final client = HttpClient();
+              try {
+                final req = await client.postUrl(Uri.parse('https://api.groq.com/openai/v1/audio/transcriptions'));
+                req.headers.set('Authorization', 'Bearer $_groqKey');
+                req.headers.set('Content-Type', 'multipart/form-data; boundary=$boundary');
+                final body = BytesBuilder();
+                void addField(String name, String value) {
+                  body.add(utf8.encode('--$boundary\r\n'));
+                  body.add(utf8.encode('Content-Disposition: form-data; name="$name"\r\n\r\n'));
+                  body.add(utf8.encode('$value\r\n'));
+                }
+                addField('model', 'whisper-large-v3-turbo');
+                addField('language', 'pt');
+                addField('response_format', 'text');
+                body.add(utf8.encode('--$boundary\r\n'));
+                body.add(utf8.encode('Content-Disposition: form-data; name="file"; filename="audio.m4a"\r\n'));
+                body.add(utf8.encode('Content-Type: audio/mp4\r\n\r\n'));
+                body.add(bytes);
+                body.add(utf8.encode('\r\n--$boundary--\r\n'));
+                final finalBytes = body.takeBytes();
+                req.contentLength = finalBytes.length;
+                req.add(finalBytes);
+                final res = await req.close().timeout(const Duration(seconds: 30));
+                final resBody = await res.transform(utf8.decoder).join();
+                if (res.statusCode == 200) return resBody.trim();
+                return null;
+              } catch (_) { return null; } finally { client.close(force: true); }
+            }
+
+            Future<String> _chat(String text) async {
+              _history.add({'role': 'user', 'content': text});
+              if (_history.length > 20) _history.removeRange(0, _history.length - 20);
+              String? reply = await _postGroq('llama-3.3-70b-versatile');
+              reply ??= await _postGroq('llama-3.1-8b-instant');
+              reply ??= 'Sem conexão com os servidores, senhor.';
+              _history.add({'role': 'assistant', 'content': reply});
+              return reply;
+            }
+
+            Future<String?> _postGroq(String model) async {
+              final client = HttpClient();
+              try {
+                final req = await client.postUrl(Uri.parse('https://api.groq.com/openai/v1/chat/completions'));
+                req.headers.set('Authorization', 'Bearer $_groqKey');
+                req.headers.set('Content-Type', 'application/json');
+                final payload = jsonEncode({
+                  'model': model,
+                  'messages': [
+                    {'role': 'system', 'content': _systemPrompt},
+                    ..._history,
+                  ],
+                  'temperature': 0.7,
+                  'max_tokens': 1024,
+                });
+                final bytes = utf8.encode(payload);
+                req.contentLength = bytes.length;
+                req.add(bytes);
+                final res = await req.close().timeout(const Duration(seconds: 15));
+                final body = await res.transform(utf8.decoder).join();
+                if (res.statusCode == 200) {
+                  final json = jsonDecode(body);
+                  return json['choices'][0]['message']['content'] as String?;
+                }
+              } catch (_) {} finally { client.close(force: true); }
+              return null;
+            }
+
+            void _add(String author, String text, {bool isStark = false}) {
+              setState(() => _messages.add(ChatMsg(author, text, isStark)));
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (_scroll.hasClients) {
+                  _scroll.animateTo(_scroll.position.maxScrollExtent,
+                      duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+                }
+              });
+            }
+
+            @override
+            void dispose() {
+              _pulse.dispose();
+              _scroll.dispose();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: Container(
+                  decoration: const BoxDecoration(
+                    gradient: RadialGradient(
+                      center: Alignment.topCenter,
+                      radius: 1.4,
+                      colors: [Color(0xFF2A0808), Color(0xFF000000)],
+                    ),
+                  ),
+                  child: SafeArea(
+                    child: Column(children: [
+                      _header(),
+                      Expanded(child: _ready ? _list() : const Center(child: CircularProgressIndicator(color: Colors.red))),
+                      _micHud(),
+                    ]),
+                  ),
+                ),
+              );
+            }
+
+            Widget _header() => Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.red.withOpacity(0.3)))),
+              child: Row(children: [
+                AnimatedBuilder(
+                  animation: _pulse,
+                  builder: (_, __) => Container(
+                    width: 12, height: 12,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.red.withOpacity(0.5 + _pulse.value * 0.5),
+                      boxShadow: [BoxShadow(color: Colors.red.withOpacity(0.7), blurRadius: 12)],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const Text('S.T.A.R.K.', style: TextStyle(color: Color(0xFFFF4444), fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 3)),
+                const Spacer(),
+                Text('v1.0', style: TextStyle(color: Colors.red.withOpacity(0.5), fontSize: 12)),
+              ]),
+            );
+
+            Widget _list() => ListView.builder(
+              controller: _scroll,
+              padding: const EdgeInsets.all(16),
+              itemCount: _messages.length + (_thinking ? 1 : 0),
+              itemBuilder: (_, i) {
+                if (i == _messages.length) return _bubble('Stark', '...', isStark: true);
+                final m = _messages[i];
+                return _bubble(m.author, m.text, isStark: m.isStark);
+              },
+            );
+
+            Widget _bubble(String a, String t, {bool isStark = false}) => Align(
+              alignment: isStark ? Alignment.centerLeft : Alignment.centerRight,
+              child: Container(
+                margin: const EdgeInsets.symmetric(vertical: 6),
+                padding: const EdgeInsets.all(12),
+                constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
+                decoration: BoxDecoration(
+                  color: isStark ? Colors.red.withOpacity(0.08) : Colors.cyan.withOpacity(0.08),
+                  border: Border.all(color: isStark ? Colors.red.withOpacity(0.5) : Colors.cyan.withOpacity(0.5)),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(a.toUpperCase(), style: TextStyle(
+                    color: isStark ? Colors.red : Colors.cyan,
+                    fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
+                  const SizedBox(height: 4),
+                  Text(t, style: const TextStyle(color: Colors.white, fontSize: 14, height: 1.4)),
+                ]),
+              ),
+            );
+
+            Widget _micHud() => Container(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Column(children: [
+                if (_speaking) const Padding(
+                  padding: EdgeInsets.only(bottom: 12),
+                  child: Text('🔊 STARK FALANDO', style: TextStyle(color: Colors.red, fontSize: 11, letterSpacing: 2)),
+                ),
+                GestureDetector(
+                  onTap: _thinking ? null : _toggle,
+                  child: AnimatedBuilder(
+                    animation: _pulse,
+                    builder: (_, __) {
+                      final glow = _recording ? 1.0 : (0.3 + _pulse.value * 0.4);
+                      return Container(
+                        width: 90, height: 90,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.black,
+                          border: Border.all(color: Colors.red, width: 2),
+                          boxShadow: [BoxShadow(color: Colors.red.withOpacity(glow * 0.6),
+                            blurRadius: _recording ? 30 : 15, spreadRadius: _recording ? 4 : 0)],
+                        ),
+                        child: Center(child: Icon(
+                          _recording ? Icons.stop : (_thinking ? Icons.hourglass_top : Icons.mic),
+                          color: Colors.red, size: 36)),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  _recording ? 'GRAVANDO...' : (_thinking ? 'PROCESSANDO...' : 'TOQUE PARA FALAR'),
+                  style: TextStyle(color: Colors.red.withOpacity(0.8), fontSize: 11, letterSpacing: 2)),
+              ]),
+            );
+          }
+
+          class ChatMsg {
+            final String author, text;
+            final bool isStark;
+            ChatMsg(this.author, this.text, this.isStark);
+          }
+          DART
+
+          perl -0pi -e 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO"\/>\n    <application android:usesCleartextTraffic="true"/' android/app/src/main/AndroidManifest.xml
+
+          MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1)
+          PKG_DIR=$(dirname "$MAIN_ACT")
+          PKG_NAME=$(echo "$PKG_DIR" | sed 's|android/app/src/main/kotlin/||; s|/|.|g')
+
+          cat > "$MAIN_ACT" <<'KOT'
+          package __PKG__
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.media.MediaPlayer
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.Bundle
+          import android.speech.tts.TextToSpeech
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.util.Locale
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "com.stark/native"
+              private var recorder: MediaRecorder? = null
+              private var recordFile: File? = null
+              private var tts: TextToSpeech? = null
+              private var mediaPlayer: MediaPlayer? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts?.language = Locale("pt", "BR")
+                          tts?.setPitch(0.95f)
+                          tts?.setSpeechRate(1.05f)
+                      }
+                  }
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "requestMic" -> {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                                  checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                  requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+                                  result.success(false)
+                              } else {
+                                  result.success(true)
+                              }
+                          }
+                          "startRecord" -> {
+                              try {
+                                  val file = File(cacheDir, "stark_rec_${System.currentTimeMillis()}.m4a")
+                                  val rec: MediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                      MediaRecorder(this)
+                                  } else {
+                                      @Suppress("DEPRECATION")
+                                      MediaRecorder()
+                                  }
+                                  rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+                                  rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                                  rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                                  rec.setAudioEncodingBitRate(64000)
+                                  rec.setAudioSamplingRate(16000)
+                                  rec.setOutputFile(file.absolutePath)
+                                  rec.prepare()
+                                  rec.start()
+                                  recorder = rec
+                                  recordFile = file
+                                  result.success(file.absolutePath)
+                              } catch (e: Exception) {
+                                  result.error("REC_ERR", e.message, null)
+                              }
+                          }
+                          "stopRecord" -> {
+                              try {
+                                  recorder?.stop()
+                                  recorder?.release()
+                                  recorder = null
+                                  result.success(recordFile?.absolutePath)
+                              } catch (e: Exception) {
+                                  recorder?.release()
+                                  recorder = null
+                                  result.error("STOP_ERR", e.message, null)
+                              }
+                          }
+                          "speak" -> {
+                              val text = call.argument<String>("text") ?: ""
+                              mediaPlayer?.stop()
+                              mediaPlayer?.release()
+                              mediaPlayer = null
+                              tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "stark")
+                              result.success(true)
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  recorder?.release()
+                  mediaPlayer?.release()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+          }
+          KOT
+
+          sed -i "s/__PKG__/$PKG_NAME/g" "$MAIN_ACT"
           flutter pub get
           flutter build apk --release --no-tree-shake-icons
 
